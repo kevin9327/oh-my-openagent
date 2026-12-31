@@ -1,0 +1,45 @@
+# Does dropping an event tap crash? Before and after its cure. Test branch only, never for dev.
+name: CU tap churn
+on:
+  push:
+    branches: ["ci/cu1225-churn"]
+permissions:
+  contents: read
+jobs:
+  churn:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - name: Churn
+        run: |
+          set -uo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          toolchain=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$toolchain" --profile minimal; rustup default "$toolchain"
+          T=crates/omo-computer-backend-macos/src/guard/os/tap.rs
+          build() { cargo build --release --locked -q -p omo-computer-backend-macos --example tap_churn && cp target/release/examples/tap_churn "$1"; }
+          build after || exit 1
+          cp tap.before.rs $T; build before || exit 1
+          for side in before after before after; do
+            bad=0; codes=""
+            for i in $(seq 1 25); do ./$side 200 > out.txt 2> err.txt; c=$?; [ $c -eq 0 ] || { bad=$((bad+1)); codes="$codes $c"; }; done
+            quick=0
+            for i in $(seq 1 150); do ./$side 1 > /dev/null 2>&1 || quick=$((quick+1)); done
+            echo "CHURN $side: 25 runs of 200: $bad ended badly ($codes ); 150 runs of 1: $quick ended badly; last: $(cat out.txt)"
+          done
+          sleep 20
+          ls ~/Library/Logs/DiagnosticReports/ /Library/Logs/DiagnosticReports/ 2>/dev/null | head -20
+          for f in $(ls -t ~/Library/Logs/DiagnosticReports/*.ips 2>/dev/null | head -4); do echo "IPS $f"; tail -n +2 "$f" | python3 -c '
+          import json,sys
+          d=json.load(sys.stdin); print("IPS", d.get("procName"), d.get("exception"), d.get("asi"))
+          im=d.get("usedImages",[])
+          for i,t in enumerate(d.get("threads",[])):
+              if t.get("triggered") or t.get("name","").startswith("omo") or i==0:
+                  print("IPS  thread", i, t.get("name"), "TRIGGERED" if t.get("triggered") else "")
+                  for fr in t["frames"][:14]: print("IPS     ", im[fr["imageIndex"]].get("name"), fr.get("symbol"), fr.get("symbolLocation"))
+          '; done
